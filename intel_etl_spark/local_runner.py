@@ -428,45 +428,82 @@ def run_local_silver_to_gold(
 
         has_conv = (outcomes_df["outcome_metric_name"] == "conversions").any()
         primary_metric = "conversions" if has_conv else "google_trends_index"
-        mmm_panel_df = con.execute(
-            f"""
-            SELECT
-                b.*,
-                o.outcome_metric_name,
-                o.outcome_value,
-                o.outcome_source,
-                o.promo_flag,
-                o.holiday_flag,
-                o.price_index,
-                o.macro_seasonality
-            FROM bw_full b
-            INNER JOIN outcomes_tbl o
-                ON b.week_start = CAST(o.week_start AS DATE)
-                AND b.country_iso = o.country_iso
-                AND b.brand_id = o.brand_id
-            WHERE o.outcome_metric_name = '{primary_metric}'
-            """
-        ).fetchdf()
 
-        mmm_proxy_df = con.execute(
-            """
-            SELECT
-                b.*,
-                o.outcome_metric_name,
-                o.outcome_value,
-                o.outcome_source,
-                o.promo_flag,
-                o.holiday_flag,
-                o.price_index,
-                o.macro_seasonality
-            FROM bw_full b
-            INNER JOIN outcomes_tbl o
-                ON b.week_start = CAST(o.week_start AS DATE)
-                AND b.country_iso = o.country_iso
-                AND b.brand_id = o.brand_id
-            WHERE o.outcome_metric_name = 'google_trends_index'
-            """
-        ).fetchdf()
+        def _build_panel_for_metric(metric_name: str) -> pd.DataFrame:
+            return con.execute(
+                """
+                WITH scope_bounds AS (
+                    SELECT
+                        country_iso,
+                        brand_id,
+                        MIN(week_start) AS min_week,
+                        MAX(week_start) AS max_week,
+                        BOOL_OR(is_spend_modeled) AS scope_is_spend_modeled
+                    FROM bw_full
+                    GROUP BY 1, 2
+                ),
+                market_week AS (
+                    SELECT
+                        CAST(f.week_start AS DATE) AS week_start,
+                        f.country_iso,
+                        SUM(f.spend_usd) AS cw_spend,
+                        SUM(f.impressions) AS cw_impr,
+                        MAX(b.category_hhi) AS cw_hhi
+                    FROM fct_enriched f
+                    LEFT JOIN bw_full b
+                        ON CAST(f.week_start AS DATE) = b.week_start
+                        AND f.country_iso = b.country_iso
+                        AND f.brand_id = b.brand_id
+                    GROUP BY 1, 2
+                )
+                SELECT
+                    CAST(o.week_start AS DATE) AS week_start,
+                    o.country_iso,
+                    o.brand_id,
+                    COALESCE(b.own_spend_meta_usd, 0.0) AS own_spend_meta_usd,
+                    COALESCE(b.own_spend_youtube_usd, 0.0) AS own_spend_youtube_usd,
+                    COALESCE(b.own_spend_tiktok_usd, 0.0) AS own_spend_tiktok_usd,
+                    COALESCE(b.own_spend_display_usd, 0.0) AS own_spend_display_usd,
+                    COALESCE(b.own_spend_total_usd, 0.0) AS own_spend_total_usd,
+                    CASE
+                        WHEN sb.scope_is_spend_modeled THEN NULL
+                        ELSE COALESCE(b.own_impressions_total, 0.0)
+                    END AS own_impressions_total,
+                    COALESCE(b.competitor_spend_usd, COALESCE(mw.cw_spend, 0.0)) AS competitor_spend_usd,
+                    COALESCE(b.competitor_impressions, COALESCE(mw.cw_impr, 0.0)) AS competitor_impressions,
+                    COALESCE(b.category_hhi, COALESCE(mw.cw_hhi, 0.0)) AS category_hhi,
+                    COALESCE(b.avg_creative_quality_score, 0.0) AS avg_creative_quality_score,
+                    COALESCE(b.avg_creative_age_weeks, 0.0) AS avg_creative_age_weeks,
+                    COALESCE(b.audit_coverage_pct, 0.0) AS audit_coverage_pct,
+                    CAST(sb.scope_is_spend_modeled AS BOOLEAN) AS is_spend_modeled,
+                    COALESCE(b.is_weekly_interpolated, FALSE) AS is_weekly_interpolated,
+                    o.outcome_metric_name,
+                    o.outcome_value,
+                    o.outcome_source,
+                    o.promo_flag,
+                    o.holiday_flag,
+                    o.price_index,
+                    o.macro_seasonality
+                FROM outcomes_tbl o
+                INNER JOIN scope_bounds sb
+                    ON o.country_iso = sb.country_iso
+                    AND o.brand_id = sb.brand_id
+                    AND CAST(o.week_start AS DATE) BETWEEN sb.min_week AND sb.max_week
+                LEFT JOIN bw_full b
+                    ON CAST(o.week_start AS DATE) = b.week_start
+                    AND o.country_iso = b.country_iso
+                    AND o.brand_id = b.brand_id
+                LEFT JOIN market_week mw
+                    ON CAST(o.week_start AS DATE) = mw.week_start
+                    AND o.country_iso = mw.country_iso
+                WHERE o.outcome_metric_name = ?
+                ORDER BY o.country_iso, o.brand_id, week_start
+                """,
+                [metric_name],
+            ).fetchdf()
+
+        mmm_panel_df = _build_panel_for_metric(primary_metric)
+        mmm_proxy_df = _build_panel_for_metric("google_trends_index")
     finally:
         con.close()
 

@@ -420,43 +420,84 @@ def run_silver_to_gold(
         .drop("_raw_own_impr", "_interp_spend", "_w_quality", "_w_age", "_verified_spend", "_cw_spend", "_cw_impr", "_brand_share_sq")
     )
 
+    scope_bounds = brand_week_full.groupBy("country_iso", "brand_id").agg(
+        F.min("week_start").alias("_min_week"),
+        F.max("week_start").alias("_max_week"),
+        F.max(F.col("is_spend_modeled").cast("int")).cast("boolean").alias("_scope_is_spend_modeled"),
+    )
+    market_week = (
+        split_df.groupBy("week_start", "country_iso")
+        .agg(
+            F.sum("spend_usd").alias("_mw_spend"),
+            F.sum("impressions").alias("_mw_impr"),
+        )
+        .join(
+            brand_week_full.groupBy("week_start", "country_iso").agg(F.max("category_hhi").alias("_mw_hhi")),
+            on=["week_start", "country_iso"],
+            how="left",
+        )
+    )
+
     conv_outcomes = outcomes_df.filter(F.col("outcome_metric_name") == "conversions")
     proxy_outcomes = outcomes_df.filter(F.col("outcome_metric_name") == "google_trends_index")
     primary_outcomes = conv_outcomes if conv_outcomes.head(1) else proxy_outcomes
 
-    mmm_panel = brand_week_full.join(
-        primary_outcomes.select(
-            "week_start",
-            "country_iso",
-            "brand_id",
-            "outcome_metric_name",
-            "outcome_value",
-            "outcome_source",
-            "promo_flag",
-            "holiday_flag",
-            "price_index",
-            "macro_seasonality",
-        ),
-        on=["week_start", "country_iso", "brand_id"],
-        how="inner",
-    )
+    def _build_spark_panel(outcomes_sub: DataFrame) -> DataFrame:
+        spine = (
+            outcomes_sub.select(
+                F.col("week_start").cast("date").alias("week_start"),
+                "country_iso",
+                "brand_id",
+                "outcome_metric_name",
+                "outcome_value",
+                "outcome_source",
+                "promo_flag",
+                "holiday_flag",
+                "price_index",
+                "macro_seasonality",
+            )
+            .join(scope_bounds, on=["country_iso", "brand_id"], how="inner")
+            .filter((F.col("week_start") >= F.col("_min_week")) & (F.col("week_start") <= F.col("_max_week")))
+        )
+        return (
+            spine.join(brand_week_full, on=["week_start", "country_iso", "brand_id"], how="left")
+            .join(market_week, on=["week_start", "country_iso"], how="left")
+            .select(
+                "week_start",
+                "country_iso",
+                "brand_id",
+                F.coalesce(F.col("own_spend_meta_usd"), F.lit(0.0)).alias("own_spend_meta_usd"),
+                F.coalesce(F.col("own_spend_youtube_usd"), F.lit(0.0)).alias("own_spend_youtube_usd"),
+                F.coalesce(F.col("own_spend_tiktok_usd"), F.lit(0.0)).alias("own_spend_tiktok_usd"),
+                F.coalesce(F.col("own_spend_display_usd"), F.lit(0.0)).alias("own_spend_display_usd"),
+                F.coalesce(F.col("own_spend_total_usd"), F.lit(0.0)).alias("own_spend_total_usd"),
+                F.when(F.col("_scope_is_spend_modeled") == F.lit(True), F.lit(None).cast("double"))
+                .otherwise(F.coalesce(F.col("own_impressions_total"), F.lit(0.0)))
+                .alias("own_impressions_total"),
+                F.coalesce(F.col("competitor_spend_usd"), F.coalesce(F.col("_mw_spend"), F.lit(0.0))).alias(
+                    "competitor_spend_usd"
+                ),
+                F.coalesce(F.col("competitor_impressions"), F.coalesce(F.col("_mw_impr"), F.lit(0.0))).alias(
+                    "competitor_impressions"
+                ),
+                F.coalesce(F.col("category_hhi"), F.coalesce(F.col("_mw_hhi"), F.lit(0.0))).alias("category_hhi"),
+                F.coalesce(F.col("avg_creative_quality_score"), F.lit(0.0)).alias("avg_creative_quality_score"),
+                F.coalesce(F.col("avg_creative_age_weeks"), F.lit(0.0)).alias("avg_creative_age_weeks"),
+                F.coalesce(F.col("audit_coverage_pct"), F.lit(0.0)).alias("audit_coverage_pct"),
+                F.col("_scope_is_spend_modeled").cast("boolean").alias("is_spend_modeled"),
+                F.coalesce(F.col("is_weekly_interpolated"), F.lit(False)).alias("is_weekly_interpolated"),
+                "outcome_metric_name",
+                "outcome_value",
+                "outcome_source",
+                "promo_flag",
+                "holiday_flag",
+                "price_index",
+                "macro_seasonality",
+            )
+        )
 
-    mmm_proxy_panel = brand_week_full.join(
-        proxy_outcomes.select(
-            "week_start",
-            "country_iso",
-            "brand_id",
-            "outcome_metric_name",
-            "outcome_value",
-            "outcome_source",
-            "promo_flag",
-            "holiday_flag",
-            "price_index",
-            "macro_seasonality",
-        ),
-        on=["week_start", "country_iso", "brand_id"],
-        how="inner",
-    )
+    mmm_panel = _build_spark_panel(primary_outcomes)
+    mmm_proxy_panel = _build_spark_panel(proxy_outcomes)
 
     write_spark_parquet_atomic(fct_delivery, gold_root / "fct_ad_delivery_weekly", partition_cols=["country_iso"])
     write_spark_parquet_atomic(monthly_brand, gold_root / "gold_brand_monthly", partition_cols=["country_iso"])
